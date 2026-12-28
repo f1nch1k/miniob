@@ -253,14 +253,31 @@ RC Table::make_record(int value_num, const Value *values, Record &record)
 
 RC Table::set_value_to_record(char *record_data, const Value &value, const FieldMeta *field)
 {
-  size_t       copy_len = field->len();
-  const size_t data_len = value.length();
-  if (field->type() == AttrType::CHARS) {
-    if (copy_len > data_len) {
-      copy_len = data_len + 1;
+  const size_t field_len = static_cast<size_t>(field->len());
+  const size_t data_len = static_cast<size_t>(value.length());
+  char *destination = record_data + field->offset();
+
+  if (field->type() == AttrType::VECTORS) {
+    // A VECTOR field is fixed-width in the record. Reject overflow and zero
+    // pad the unused tail; never read beyond the Value's owned payload.
+    // VECTOR(N) is a fixed-dimension type. Padding a shorter vector would
+    // make its apparent dimension depend on the storage layout and would
+    // allow values with incompatible dimensions into the same column.
+    if (data_len == 0 || data_len != field_len || data_len % sizeof(float) != 0) {
+      return RC::INVALID_ARGUMENT;
     }
+    memcpy(destination, value.data(), data_len);
+    return RC::SUCCESS;
   }
-  memcpy(record_data + field->offset(), value.data(), copy_len);
+
+  size_t copy_len = field_len;
+  if (field->type() == AttrType::CHARS && copy_len > data_len) {
+    copy_len = data_len + 1;
+  }
+  if (copy_len > data_len && field->type() != AttrType::CHARS) {
+    return RC::INVALID_ARGUMENT;
+  }
+  memcpy(destination, value.data(), copy_len);
   return RC::SUCCESS;
 }
 

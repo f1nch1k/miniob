@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cstddef>
 
 #include "common/log/log.h"
 #include "common/lang/string.h"
@@ -40,12 +41,26 @@ ArithmeticExpr *create_arithmetic_expression(ArithmeticExpr::Type type,
   return expr;
 }
 
-UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
-                                           Expression *child,
-                                           const char *sql_string,
-                                           YYLTYPE *llocp)
+Expression *create_function_expression(const char *function_name,
+                                        vector<unique_ptr<Expression>> *arguments,
+                                        const char *sql_string,
+                                        YYLTYPE *llocp)
 {
-  UnboundAggregateExpr *expr = new UnboundAggregateExpr(aggregate_name, child);
+  // Сохраняем существующую семантику агрегатных функций.
+  AggregateExpr::Type aggregate_type;
+  if (AggregateExpr::type_from_string(function_name, aggregate_type) == RC::SUCCESS) {
+    if (arguments->size() != 1) {
+      delete arguments;
+      return nullptr;
+    }
+    Expression *child = arguments->front().release();
+    delete arguments;
+    auto *expr = new UnboundAggregateExpr(function_name, child);
+    expr->set_name(token_name(sql_string, llocp));
+    return expr;
+  }
+  auto *expr = new FunctionExpr(function_name, std::move(*arguments));
+  delete arguments;
   expr->set_name(token_name(sql_string, llocp));
   return expr;
 }
@@ -363,14 +378,16 @@ attr_def:
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
       $$->name = $1;
-      $$->length = $4;
+      // VECTOR(N) stores N single-precision floats, not N bytes.
+      if ($$->type == AttrType::VECTORS && ($4 <= 0 || $4 > 16383)) YYERROR;
+      $$->length = $$->type == AttrType::VECTORS ? static_cast<size_t>($4) * sizeof(float) : $4;
     }
     | ID type
     {
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
       $$->name = $1;
-      $$->length = 4;
+      $$->length = $$->type == AttrType::VECTORS ? 2048 * sizeof(float) : 4;
     }
     ;
 number:
@@ -410,11 +427,20 @@ attr_list:
     ;
 
 insert_stmt:        /*insert   语句的语法解析树*/
-    INSERT INTO ID VALUES LBRACE value_list RBRACE 
+    INSERT INTO ID VALUES LBRACE expression_list RBRACE 
     {
       $$ = new ParsedSqlNode(SCF_INSERT);
       $$->insertion.relation_name = $3;
-      $$->insertion.values.swap(*$6);
+      for (const auto &expr : *$6) {
+        Value value;
+        if (expr->try_get_value(value) != RC::SUCCESS) {
+          delete $6;
+          delete $$;
+          $$ = nullptr;
+          YYERROR;
+        }
+        $$->insertion.values.emplace_back(std::move(value));
+      }
       delete $6;
     }
     ;
@@ -572,8 +598,9 @@ expression:
     ;
 
 aggregate_expression:
-    ID LBRACE expression RBRACE {
-      $$ = create_aggregate_expression($1, $3, sql_string, &@$);
+    ID LBRACE expression_list RBRACE {
+      $$ = create_function_expression($1, $3, sql_string, &@$);
+      if ($$ == nullptr) YYERROR;
     }
     ;
 
@@ -645,6 +672,23 @@ condition:
       $$->right_value = *$3;
       $$->comp = $2;
 
+      delete $1;
+      delete $3;
+    }
+    | rel_attr comp_op aggregate_expression
+    {
+      $$ = new ConditionSqlNode;
+      $$->left_is_attr = 1;
+      $$->left_attr = *$1;
+      $$->right_is_attr = 0;
+      if ($3->try_get_value($$->right_value) != RC::SUCCESS) {
+        delete $1;
+        delete $3;
+        delete $$;
+        $$ = nullptr;
+        YYERROR;
+      }
+      $$->comp = $2;
       delete $1;
       delete $3;
     }

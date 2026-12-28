@@ -92,6 +92,9 @@ public:
   void set_data(const char *data, int length) { this->set_data(const_cast<char *>(data), length); }
   void set_value(const Value &value);
   void set_boolean(bool val);
+  void set_vector(const float *values, int count);
+  const float *get_vector() const;
+  int vector_size() const { return attr_type_ == AttrType::VECTORS ? length_ / static_cast<int>(sizeof(float)) : 0; }
 
   string to_string() const;
 
@@ -118,6 +121,7 @@ public:
   void set_float(float val);
   void set_string(const char *s, int len = 0);
   void set_empty_string(int len);
+  void set_vector_data(const char *data, int length);
   void set_string_from_other(const Value &other);
 
 private:
@@ -132,6 +136,6 @@ private:
     char   *pointer_value_;
   } value_ = {.int_value_ = 0};
 
-  /// 是否申请并占有内存, 目前对于 CHARS 类型 own_data_ 为true, 其余类型 own_data_ 为false
+  /// Whether this value owns its variable-length payload (CHARS or VECTORS).
   bool own_data_ = false;
 };

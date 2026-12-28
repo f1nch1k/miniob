@@ -129,10 +129,19 @@ RC Column::append_value(const Value &value)
     return RC::INTERNAL;
   }
 
-  size_t total_bytes = std::min(value.length(), attr_len_);
-  memcpy(data_ + count_ * attr_len_, value.data(), total_bytes);
-  if (total_bytes < attr_len_)
-    data_[count_ * attr_len_ + total_bytes] = 0;
+  if (attr_type_ == AttrType::VECTORS &&
+      (value.attr_type() != AttrType::VECTORS || value.length() <= 0 || value.length() != attr_len_ ||
+          value.length() % static_cast<int>(sizeof(float)) != 0)) {
+    return RC::INVALID_ARGUMENT;
+  }
+
+  size_t total_bytes = attr_type_ == AttrType::VECTORS ? static_cast<size_t>(value.length())
+                                                       : std::min(static_cast<size_t>(value.length()), static_cast<size_t>(attr_len_));
+  char *destination = data_ + count_ * attr_len_;
+  memcpy(destination, value.data(), total_bytes);
+  if (total_bytes < static_cast<size_t>(attr_len_)) {
+    memset(destination + total_bytes, 0, attr_len_ - total_bytes);
+  }
 
   count_ += 1;
   return RC::SUCCESS;

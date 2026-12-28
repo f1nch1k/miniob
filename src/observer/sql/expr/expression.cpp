@@ -15,6 +15,12 @@ See the Mulan PSL v2 for more details. */
 #include "sql/expr/expression.h"
 #include "sql/expr/tuple.h"
 #include "sql/expr/arithmetic_operator.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 
 using namespace std;
 
@@ -68,6 +74,189 @@ RC ValueExpr::get_value(const Tuple &tuple, Value &value) const
 RC ValueExpr::get_column(Chunk &chunk, Column &column)
 {
   column.init(value_, chunk.rows());
+  return RC::SUCCESS;
+}
+
+
+AttrType FunctionExpr::value_type() const
+{
+  string name = function_name_;
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+  if (name == "STRING_TO_VECTOR" || name == "TO_VECTOR") return AttrType::VECTORS;
+  if (name == "VECTOR_TO_STRING" || name == "FROM_VECTOR") return AttrType::CHARS;
+  if (name == "DISTANCE" || name == "VECTOR_DISTANCE") return AttrType::FLOATS;
+  return AttrType::UNDEFINED;
+}
+
+int FunctionExpr::value_length() const
+{
+  const AttrType result_type = value_type();
+  if (result_type == AttrType::FLOATS) return sizeof(float);
+  if (result_type == AttrType::VECTORS) {
+    // Parse numeric tokens rather than counting characters: signs, decimals,
+    // and scientific notation must each represent exactly one element.
+    if (!arguments_.empty() && arguments_[0]->type() == ExprType::VALUE) {
+      Value input;
+      if (static_cast<const ValueExpr *>(arguments_[0].get())->try_get_value(input) == RC::SUCCESS &&
+          input.attr_type() == AttrType::CHARS && input.data() != nullptr) {
+        string text(input.data(), input.length());
+        const char *p = text.c_str();
+        while (isspace(static_cast<unsigned char>(*p))) ++p;
+        if (*p++ == '[') {
+          int count = 0;
+          while (true) {
+            while (isspace(static_cast<unsigned char>(*p))) ++p;
+            char *end = nullptr;
+            errno = 0;
+            strtof(p, &end);
+            if (end == p || errno == ERANGE) break;
+            ++count;
+            p = end;
+            while (isspace(static_cast<unsigned char>(*p))) ++p;
+            if (*p == ',') { ++p; continue; }
+            break;
+          }
+          while (isspace(static_cast<unsigned char>(*p))) ++p;
+          if (*p == ']' && count > 0 && count <= 16383) return count * static_cast<int>(sizeof(float));
+        }
+      }
+    }
+    return 16383 * static_cast<int>(sizeof(float));
+  }
+  if (result_type == AttrType::CHARS) {
+    if (!arguments_.empty()) return std::min(262128, std::max(16, arguments_[0]->value_length() * 16 + 2));
+  }
+  return -1;
+}
+
+namespace {
+RC evaluate_vector_function(const string &function_name, const vector<Value> &args, Value &result)
+{
+  string name = function_name;
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+  if (name == "STRING_TO_VECTOR" || name == "TO_VECTOR") {
+    if (args.size() != 1 || args[0].attr_type() != AttrType::CHARS || args[0].data() == nullptr) return RC::INVALID_ARGUMENT;
+    const string input(args[0].data(), args[0].length());
+    const char *p = input.c_str();
+    while (isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p++ != '[') return RC::INVALID_ARGUMENT;
+    vector<float> values;
+    while (true) {
+      while (isspace(static_cast<unsigned char>(*p))) ++p;
+      if (*p == ']') { ++p; break; }
+      if (values.size() >= 16383) return RC::INVALID_ARGUMENT;
+      errno = 0;
+      char *end = nullptr;
+      const float v = strtof(p, &end);
+      if (end == p || errno == ERANGE || !std::isfinite(v)) return RC::INVALID_ARGUMENT;
+      values.push_back(v);
+      p = end;
+      while (isspace(static_cast<unsigned char>(*p))) ++p;
+      if (*p == ',') {
+        ++p;
+        const char *next = p;
+        while (isspace(static_cast<unsigned char>(*next))) ++next;
+        if (*next == ']' || *next == '\0') return RC::INVALID_ARGUMENT;
+        continue;
+      }
+      if (*p == ']') { ++p; break; }
+      return RC::INVALID_ARGUMENT;
+    }
+    while (isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p != '\0' || values.empty()) return RC::INVALID_ARGUMENT;
+    result.set_vector(values.data(), static_cast<int>(values.size()));
+    return RC::SUCCESS;
+  }
+  if (name == "VECTOR_TO_STRING" || name == "FROM_VECTOR") {
+    if (args.size() != 1 || args[0].attr_type() != AttrType::VECTORS || args[0].vector_size() <= 0) return RC::INVALID_ARGUMENT;
+    const string text = args[0].to_string();
+    if (text.empty() || text.size() > 262128) return RC::INVALID_ARGUMENT;
+    result.set_string(text.c_str(), static_cast<int>(text.size()));
+    return RC::SUCCESS;
+  }
+  if (name == "DISTANCE" || name == "VECTOR_DISTANCE") {
+    if (args.size() != 3 || args[0].attr_type() != AttrType::VECTORS ||
+        args[1].attr_type() != AttrType::VECTORS || args[2].attr_type() != AttrType::CHARS) return RC::INVALID_ARGUMENT;
+    const int n = args[0].vector_size();
+    if (n <= 0 || n != args[1].vector_size()) return RC::INVALID_ARGUMENT;
+    if (args[2].data() == nullptr || args[2].length() <= 0) return RC::INVALID_ARGUMENT;
+    string method(args[2].data(), args[2].length());
+    std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) { return std::toupper(c); });
+    const float *a = args[0].get_vector();
+    const float *b = args[1].get_vector();
+    double dot = 0.0, norm_a = 0.0, norm_b = 0.0, squared = 0.0;
+    for (int i = 0; i < n; ++i) {
+      dot += static_cast<double>(a[i]) * b[i];
+      norm_a += static_cast<double>(a[i]) * a[i];
+      norm_b += static_cast<double>(b[i]) * b[i];
+      const double d = static_cast<double>(a[i]) - b[i];
+      squared += d * d;
+    }
+    if (method == "DOT") result.set_float(static_cast<float>(dot));
+    else if (method == "EUCLIDEAN") result.set_float(static_cast<float>(std::sqrt(squared)));
+    else if (method == "COSINE") {
+      if (norm_a == 0.0 || norm_b == 0.0) return RC::INVALID_ARGUMENT;
+      result.set_float(static_cast<float>(1.0 - dot / (std::sqrt(norm_a) * std::sqrt(norm_b))));
+    } else return RC::INVALID_ARGUMENT;
+    return RC::SUCCESS;
+  }
+  return RC::INVALID_ARGUMENT;
+}
+}
+
+RC FunctionExpr::get_value(const Tuple &tuple, Value &value) const
+{
+  vector<Value> values;
+  values.reserve(arguments_.size());
+  for (const auto &argument : arguments_) {
+    Value arg;
+    RC rc = argument->get_value(tuple, arg);
+    if (rc != RC::SUCCESS) return rc;
+    values.emplace_back(std::move(arg));
+  }
+  return evaluate_vector_function(function_name_, values, value);
+}
+
+RC FunctionExpr::try_get_value(Value &value) const
+{
+  vector<Value> values;
+  values.reserve(arguments_.size());
+  for (const auto &argument : arguments_) {
+    Value arg;
+    RC rc = argument->try_get_value(arg);
+    if (rc != RC::SUCCESS) return rc;
+    values.emplace_back(std::move(arg));
+  }
+  return evaluate_vector_function(function_name_, values, value);
+}
+
+RC FunctionExpr::get_column(Chunk &chunk, Column &column)
+{
+  vector<unique_ptr<Column>> argument_columns;
+  argument_columns.reserve(arguments_.size());
+  for (auto &argument : arguments_) {
+    auto arg_column = make_unique<Column>();
+    RC rc = argument->get_column(chunk, *arg_column);
+    if (rc != RC::SUCCESS) return rc;
+    argument_columns.emplace_back(std::move(arg_column));
+  }
+  vector<Value> values;
+  values.reserve(arguments_.size());
+  if (chunk.rows() == 0) {
+    const int length = std::max(1, value_length());
+    column.init(value_type(), length, 0);
+    return RC::SUCCESS;
+  }
+  for (int row = 0; row < chunk.rows(); ++row) {
+    values.clear();
+    for (const auto &arg_column : argument_columns) values.emplace_back(arg_column->get_value(row));
+    Value result;
+    RC rc = evaluate_vector_function(function_name_, values, result);
+    if (rc != RC::SUCCESS) return rc;
+    if (row == 0) column.init(result.attr_type(), result.length(), chunk.rows());
+    rc = column.append_value(result);
+    if (rc != RC::SUCCESS) return rc;
+  }
   return RC::SUCCESS;
 }
 
@@ -258,6 +447,21 @@ RC ComparisonExpr::eval(Chunk &chunk, vector<uint8_t> &select)
         LOG_WARN("failed to compare tuple cells. rc=%s", strrc(rc));
         return rc;
       }
+      select[i] &= result ? 1 : 0;
+    }
+
+  } else if (left_column.attr_type() == AttrType::VECTORS) {
+    if (comp_ != EQUAL_TO && comp_ != NOT_EQUAL) {
+      return RC::INVALID_ARGUMENT;
+    }
+    const int rows = left_column.column_type() == Column::Type::CONSTANT_COLUMN ? right_column.count()
+                                                                                : left_column.count();
+    for (int i = 0; i < rows; ++i) {
+      Value left_val = left_column.get_value(i);
+      Value right_val = right_column.get_value(i);
+      bool result = false;
+      rc = compare_value(left_val, right_val, result);
+      if (rc != RC::SUCCESS) return rc;
       select[i] &= result ? 1 : 0;
     }
 

@@ -128,5 +128,15 @@ RC FilterStmt::create_filter_unit(Db *db, Table *default_table, unordered_map<st
   filter_unit->set_comp(comp);
 
   // 检查两个类型是否能够比较
+  const FilterObj &left_obj = filter_unit->left();
+  const FilterObj &right_obj = filter_unit->right();
+  const AttrType left_type = left_obj.is_attr ? left_obj.field.meta()->type() : left_obj.value.attr_type();
+  const AttrType right_type = right_obj.is_attr ? right_obj.field.meta()->type() : right_obj.value.attr_type();
+  if (left_type == AttrType::VECTORS || right_type == AttrType::VECTORS) {
+    if (left_type != AttrType::VECTORS || right_type != AttrType::VECTORS ||
+        (comp != EQUAL_TO && comp != NOT_EQUAL)) {
+      return RC::INVALID_ARGUMENT;
+    }
+  }
   return rc;
 }

@@ -39,6 +39,7 @@ enum class ExprType
   STAR,                 ///< 星号，表示所有字段
   UNBOUND_FIELD,        ///< 未绑定的字段，需要在resolver阶段解析为FieldExpr
   UNBOUND_AGGREGATION,  ///< 未绑定的聚合函数，需要在resolver阶段解析为AggregateExpr
+  FUNCTION,             ///< 普通标量函数
 
   FIELD,        ///< 字段。在实际执行时，根据行数据内容提取对应字段的值
   VALUE,        ///< 常量值
@@ -463,6 +464,33 @@ public:
 private:
   string                 aggregate_name_;
   unique_ptr<Expression> child_;
+};
+
+
+/** 普通 SQL 标量函数。聚合函数仍由 AggregateExpr 单独处理。 */
+class FunctionExpr : public Expression
+{
+public:
+  FunctionExpr(const char *function_name, vector<unique_ptr<Expression>> arguments)
+      : function_name_(function_name), arguments_(std::move(arguments)) {}
+  ExprType type() const override { return ExprType::FUNCTION; }
+  unique_ptr<Expression> copy() const override
+  {
+    vector<unique_ptr<Expression>> copied;
+    for (const auto &argument : arguments_) copied.emplace_back(argument->copy());
+    return make_unique<FunctionExpr>(function_name_.c_str(), std::move(copied));
+  }
+  AttrType value_type() const override;
+  int value_length() const override;
+  RC get_value(const Tuple &tuple, Value &value) const override;
+  RC try_get_value(Value &value) const override;
+  RC get_column(Chunk &chunk, Column &column) override;
+  const char *function_name() const { return function_name_.c_str(); }
+  vector<unique_ptr<Expression>> &arguments() { return arguments_; }
+  const vector<unique_ptr<Expression>> &arguments() const { return arguments_; }
+private:
+  string function_name_;
+  vector<unique_ptr<Expression>> arguments_;
 };
 
 class AggregateExpr : public Expression

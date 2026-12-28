@@ -17,6 +17,8 @@ See the Mulan PSL v2 for more details. */
 #include "common/lang/ranges.h"
 #include "sql/parser/expression_binder.h"
 #include "sql/expr/expression_iterator.h"
+#include <algorithm>
+#include <cctype>
 
 using namespace common;
 
@@ -84,6 +86,10 @@ RC ExpressionBinder::bind_expression(unique_ptr<Expression> &expr, vector<unique
 
     case ExprType::ARITHMETIC: {
       return bind_arithmetic_expression(expr, bound_expressions);
+    } break;
+
+    case ExprType::FUNCTION: {
+      return bind_function_expression(expr, bound_expressions);
     } break;
 
     case ExprType::AGGREGATION: {
@@ -266,6 +272,18 @@ RC ExpressionBinder::bind_comparison_expression(
     right_expr.reset(right.release());
   }
 
+  // VECTOR values may only be compared with another VECTOR, and only for
+  // equality/inequality. Other operators would silently produce meaningless
+  // results because VECTOR has no ordering relation.
+  const AttrType left_type = left_expr->value_type();
+  const AttrType right_type = right_expr->value_type();
+  if (left_type == AttrType::VECTORS || right_type == AttrType::VECTORS) {
+    if (left_type != AttrType::VECTORS || right_type != AttrType::VECTORS ||
+        (comparison_expr->comp() != EQUAL_TO && comparison_expr->comp() != NOT_EQUAL)) {
+      return RC::INVALID_ARGUMENT;
+    }
+  }
+
   bound_expressions.emplace_back(std::move(expr));
   return RC::SUCCESS;
 }
@@ -397,6 +415,40 @@ RC check_aggregate_expression(AggregateExpr &expression)
   RC rc = ExpressionIterator::iterate_child_expr(expression, check_aggregate_expr);
 
   return rc;
+}
+
+
+RC ExpressionBinder::bind_function_expression(
+    unique_ptr<Expression> &expr, vector<unique_ptr<Expression>> &bound_expressions)
+{
+  if (expr == nullptr) return RC::SUCCESS;
+  auto *function_expr = static_cast<FunctionExpr *>(expr.get());
+  auto &arguments = function_expr->arguments();
+  for (auto &argument : arguments) {
+    vector<unique_ptr<Expression>> bound_children;
+    RC rc = bind_expression(argument, bound_children);
+    if (rc != RC::SUCCESS) return rc;
+    if (bound_children.size() != 1) return RC::INVALID_ARGUMENT;
+    if (bound_children[0].get() != argument.get()) argument.reset(bound_children[0].release());
+  }
+  string name = function_expr->function_name();
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+  const bool is_distance = name == "DISTANCE" || name == "VECTOR_DISTANCE";
+  const bool is_to_vector = name == "STRING_TO_VECTOR" || name == "TO_VECTOR";
+  const bool is_from_vector = name == "VECTOR_TO_STRING" || name == "FROM_VECTOR";
+  if (!is_distance && !is_to_vector && !is_from_vector) {
+    LOG_WARN("unsupported scalar function: %s", name.c_str());
+    return RC::INVALID_ARGUMENT;
+  }
+  const size_t expected = is_distance ? 3 : 1;
+  if (arguments.size() != expected) return RC::INVALID_ARGUMENT;
+  if (is_to_vector && arguments[0]->value_type() != AttrType::CHARS) return RC::INVALID_ARGUMENT;
+  if (is_from_vector && arguments[0]->value_type() != AttrType::VECTORS) return RC::INVALID_ARGUMENT;
+  if (is_distance && (arguments[0]->value_type() != AttrType::VECTORS ||
+                         arguments[1]->value_type() != AttrType::VECTORS ||
+                         arguments[2]->value_type() != AttrType::CHARS)) return RC::INVALID_ARGUMENT;
+  bound_expressions.emplace_back(std::move(expr));
+  return RC::SUCCESS;
 }
 
 RC ExpressionBinder::bind_aggregate_expression(

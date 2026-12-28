@@ -35,13 +35,16 @@ Value::Value(const Value &other)
 {
   this->attr_type_ = other.attr_type_;
   this->length_    = other.length_;
-  this->own_data_  = other.own_data_;
   switch (this->attr_type_) {
     case AttrType::CHARS: {
+      this->own_data_ = true;
       set_string_from_other(other);
     } break;
-
+    case AttrType::VECTORS: {
+      set_vector_data(other.data(), other.length_);
+    } break;
     default: {
+      this->own_data_ = false;
       this->value_ = other.value_;
     } break;
   }
@@ -65,13 +68,16 @@ Value &Value::operator=(const Value &other)
   reset();
   this->attr_type_ = other.attr_type_;
   this->length_    = other.length_;
-  this->own_data_  = other.own_data_;
   switch (this->attr_type_) {
     case AttrType::CHARS: {
+      this->own_data_ = true;
       set_string_from_other(other);
     } break;
-
+    case AttrType::VECTORS: {
+      set_vector_data(other.data(), other.length_);
+    } break;
     default: {
+      this->own_data_ = false;
       this->value_ = other.value_;
     } break;
   }
@@ -97,6 +103,7 @@ void Value::reset()
 {
   switch (attr_type_) {
     case AttrType::CHARS:
+    case AttrType::VECTORS:
       if (own_data_ && value_.pointer_value_ != nullptr) {
         delete[] value_.pointer_value_;
         value_.pointer_value_ = nullptr;
@@ -128,6 +135,9 @@ void Value::set_data(char *data, int length)
       value_.bool_value_ = *(int *)data != 0;
       length_            = length;
     } break;
+    case AttrType::VECTORS: {
+      set_vector_data(data, length);
+    } break;
     default: {
       LOG_WARN("unknown data type: %d", attr_type_);
     } break;
@@ -155,6 +165,39 @@ void Value::set_boolean(bool val)
   attr_type_         = AttrType::BOOLEANS;
   value_.bool_value_ = val;
   length_            = sizeof(val);
+}
+
+
+void Value::set_vector_data(const char *data, int length)
+{
+  reset();
+  attr_type_ = AttrType::VECTORS;
+  if (data == nullptr || length <= 0 || length % static_cast<int>(sizeof(float)) != 0) {
+    value_.pointer_value_ = nullptr;
+    length_ = 0;
+    own_data_ = false;
+    return;
+  }
+  value_.pointer_value_ = new char[length];
+  memcpy(value_.pointer_value_, data, length);
+  length_ = length;
+  own_data_ = true;
+}
+
+void Value::set_vector(const float *values, int count)
+{
+  if (values == nullptr || count <= 0 || count > 16383) {
+    reset();
+    attr_type_ = AttrType::VECTORS;
+    return;
+  }
+  set_vector_data(reinterpret_cast<const char *>(values), count * static_cast<int>(sizeof(float)));
+}
+
+const float *Value::get_vector() const
+{
+  ASSERT(attr_type_ == AttrType::VECTORS, "value is not VECTOR");
+  return reinterpret_cast<const float *>(value_.pointer_value_);
 }
 
 void Value::set_string(const char *s, int len /*= 0*/)
@@ -206,6 +249,9 @@ void Value::set_value(const Value &value)
     case AttrType::BOOLEANS: {
       set_boolean(value.get_boolean());
     } break;
+    case AttrType::VECTORS: {
+      set_vector_data(value.data(), value.length());
+    } break;
     default: {
       ASSERT(false, "got an invalid value type");
     } break;
@@ -225,7 +271,8 @@ void Value::set_string_from_other(const Value &other)
 char *Value::data() const
 {
   switch (attr_type_) {
-    case AttrType::CHARS: {
+    case AttrType::CHARS:
+    case AttrType::VECTORS: {
       return value_.pointer_value_;
     } break;
     default: {
